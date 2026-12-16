@@ -1,0 +1,37 @@
+@scope (.mas-plugin-root[data-plugin-id='periodic_event_reminder']) {
+  .per-page {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .per-game-table {
+    margin-top: 8px;
+  }
+
+  .per-event-note {
+    color: var(--ant-color-text-secondary);
+  }
+
+  .per-form-hint {
+    color: var(--ant-color-text-secondary);
+    font-size: 12px;
+    margin-top: 4px;
+  }
+
+  .per-cycle-preview {
+    color: var(--ant-color-text);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    margin-top: 6px;
+  }
+
+  .per-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .per-complete-btn {
+    min-width: 96px;
+    justify-content: center;
+  }
+}
