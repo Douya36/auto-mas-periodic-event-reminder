@@ -35,7 +35,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
     return { year, month, day: clamped, iso: formatYmd(year, month, clamped) }
   }
 
-  function parseYmdUtc(iso) {
+  function parseYmdParts(iso) {
     if (typeof iso !== 'string') return null
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim())
     if (!match) return null
@@ -47,7 +47,26 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
     if (dt.getUTCFullYear() !== year || dt.getUTCMonth() + 1 !== month || dt.getUTCDate() !== day) {
       return null
     }
-    return utc
+    return { year, month, day, utc }
+  }
+
+  function parseYmdUtc(iso) {
+    return parseYmdParts(iso)?.utc ?? null
+  }
+
+  function refreshDayToPickerDate(refreshDay) {
+    const today = todayUtc8Parts()
+    const clampedDay = Math.min(31, Math.max(1, Number(refreshDay) || 1))
+    // 优先落在当前月；若当月不足 31 天则切到下月（相邻月必为 31 天），保证 1-31 号均可直接在日历点选
+    const target =
+      daysInMonth(today.year, today.month) === 31
+        ? { year: today.year, month: today.month }
+        : shiftMonth(today.year, today.month, 1)
+    return formatYmd(target.year, target.month, clampedDay)
+  }
+
+  function extractIsoDate(value) {
+    return typeof value === 'string' ? value : value?.format?.('YYYY-MM-DD') || ''
   }
 
   function utcMsToIso(utcMs) {
@@ -119,6 +138,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
         name: '',
         cycleType: 'monthly',
         refreshDay: 1,
+        refreshDate: '',
         intervalDays: 7,
         startDate: '',
         remindEnabled: true,
@@ -235,6 +255,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           name: '',
           cycleType: 'monthly',
           refreshDay: 1,
+          refreshDate: refreshDayToPickerDate(1),
           intervalDays: 7,
           startDate: todayIso(),
           remindEnabled: true,
@@ -242,6 +263,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
         }
       }
       const openEditEvent = (game, item) => {
+        const refreshDay = item.refreshDay ?? 1
         eventModal.value = {
           open: true,
           mode: 'edit',
@@ -249,7 +271,8 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           uid: item.uid,
           name: item.name,
           cycleType: item.cycleType || 'monthly',
-          refreshDay: item.refreshDay ?? 1,
+          refreshDay,
+          refreshDate: refreshDayToPickerDate(refreshDay),
           intervalDays: item.intervalDays ?? 7,
           startDate: item.startDate || todayIso(),
           remindEnabled: item.remindEnabled !== false,
@@ -264,7 +287,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
         if (modal.cycleType === 'interval') {
           return modal.intervalDays == null || !modal.startDate
         }
-        return modal.refreshDay == null
+        return modal.refreshDay == null || !modal.refreshDate
       })
 
       async function submitEvent() {
@@ -585,6 +608,16 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           }
         )
 
+      const renderDatePicker = (value, onSelect) =>
+        h(antd.DatePicker, {
+          value: value || undefined,
+          valueFormat: 'YYYY-MM-DD',
+          format: 'YYYY-MM-DD',
+          allowClear: false,
+          style: { width: '100%' },
+          onChange: val => onSelect(extractIsoDate(val)),
+        })
+
       const renderEventModal = () =>
         h(
           ui.AppModal,
@@ -629,6 +662,8 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                           eventModal.value.cycleType = value
                           if (value === 'interval' && !eventModal.value.startDate) {
                             eventModal.value.startDate = todayIso()
+                          } else if (value === 'monthly' && !eventModal.value.refreshDate) {
+                            eventModal.value.refreshDate = refreshDayToPickerDate(eventModal.value.refreshDay)
                           }
                         },
                       }),
@@ -657,18 +692,8 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                           { label: t('event.startDate'), extra: t('event.startDateHint') },
                           {
                             default: () => [
-                              h(antd.DatePicker, {
-                                value: eventModal.value.startDate || undefined,
-                                valueFormat: 'YYYY-MM-DD',
-                                format: 'YYYY-MM-DD',
-                                allowClear: false,
-                                style: { width: '100%' },
-                                onChange: value => {
-                                  eventModal.value.startDate =
-                                    typeof value === 'string'
-                                      ? value
-                                      : value?.format?.('YYYY-MM-DD') || ''
-                                },
+                              renderDatePicker(eventModal.value.startDate, iso => {
+                                eventModal.value.startDate = iso
                               }),
                               cyclePreview.value
                                 ? h(
@@ -687,21 +712,21 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                           { label: t('event.refreshDay'), extra: t('event.refreshDayHint') },
                           {
                             default: () => [
-                              h(ui.NumberStepper, {
-                                modelValue: eventModal.value.refreshDay,
-                                min: 1,
-                                max: 31,
-                                precision: 0,
-                                ariaLabel: t('event.refreshDay'),
-                                'onUpdate:modelValue': value => {
-                                  eventModal.value.refreshDay = value
-                                },
+                              renderDatePicker(eventModal.value.refreshDate, iso => {
+                                eventModal.value.refreshDate = iso
+                                const parts = parseYmdParts(iso)
+                                if (parts) {
+                                  eventModal.value.refreshDay = parts.day
+                                }
                               }),
                               cyclePreview.value
                                 ? h(
                                     'p',
                                     { class: 'per-cycle-preview' },
-                                    t('event.cyclePreview', cyclePreview.value)
+                                    t('event.refreshDayPreview', {
+                                      day: eventModal.value.refreshDay,
+                                      ...cyclePreview.value,
+                                    })
                                   )
                                 : null,
                             ],

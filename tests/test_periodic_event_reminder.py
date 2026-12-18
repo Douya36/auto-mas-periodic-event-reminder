@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from auto_mas_core import config_manager
+from starlette.requests import Request
+
 from periodic_event_reminder.config import NEVER_DATE, PeriodicEventConfig
 from periodic_event_reminder.plugin import PeriodicEventReminderPlugin
 from periodic_event_reminder.reminder import (
@@ -23,7 +25,6 @@ from periodic_event_reminder.reminder import (
     next_notify_time,
     reminder_line,
 )
-from starlette.requests import Request
 
 
 def _make_request(payload: object | None = None) -> Request:

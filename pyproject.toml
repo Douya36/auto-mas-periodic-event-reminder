@@ -1,10 +1,10 @@
 [build-system]
 requires = ["setuptools>=77", "wheel"]
-build-backend = "setuptools.build_meda"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-periodic-event-reminder"
-version = "0.1.0"
+version = "0.1.1"
 description = "AUTO-MAS 周期性活动推送插件：支持按月固定日与自定义天数循环周期，到期前三天提醒，确认完成后本周期不再提醒"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.12,<3.13"
