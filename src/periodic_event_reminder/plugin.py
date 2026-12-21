@@ -2,8 +2,10 @@
 
 import asyncio
 from datetime import date, datetime
+from typing import Any
 
-from auto_mas_core import BasePlugin, config_manager
+from auto_mas_core import config_manager
+from auto_mas_core.adapters.tool import ToolDecl, ToolEntry, ToolPlugin
 from auto_mas_core.notify import Notify, NotifyPayload
 from auto_mas_core.utils import UTC8, get_logger
 
@@ -22,17 +24,19 @@ from .reminder import (
 logger = get_logger("周期活动提醒")
 
 
-class PeriodicEventReminderPlugin(PeriodicEventApi, BasePlugin):
-    """登记各游戏按月刷新的周期活动，到期前三天提醒，确认完成后本周期不再提醒。
+class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
+    """登记各游戏按月或自定义天数刷新的周期活动，到期前三天提醒，确认完成后本周期不再提醒。
 
     调度采用「定时器 + 短任务」链：检查是限时后台任务，等待间隔交由事件循环定时器，
     不长期占用后台任务槽位，停用或重载预检可随时通过。
     """
 
+    tool_type_key = "periodic_event_reminder"
+    decl = ToolDecl(tool_class=ToolEntry)
     config_class = PeriodicEventConfig
     config: PeriodicEventConfig
 
-    def __init__(self, config=None, record=None) -> None:
+    def __init__(self, config: Any = None, record: Any = None) -> None:
         super().__init__(config=config, record=record)
         self._timer: asyncio.TimerHandle | None = None
         self._active = False
@@ -44,14 +48,24 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, BasePlugin):
         self.reschedule()
         logger.info("周期性活动推送插件已启用")
 
-    async def on_disable(self) -> None:
-        """取消待执行定时器；在途检查任务由宿主任务组回收。"""
+    def _cleanup_runtime(self) -> None:
+        """幂等释放运行态标志与定时器，供停用、退出及启用失败回滚共用。"""
         self._active = False
         self._cancel_timer()
 
+    async def on_disable(self) -> None:
+        """取消待执行定时器；在途检查任务由宿主任务组回收。"""
+        self._cleanup_runtime()
+
+    async def on_fail_cleanup(
+        self, during: Any, lifecycle_context: Any, exc: BaseException
+    ) -> None:
+        """启用或重载失败回滚时清理定时器与活动标志，避免残留后台触发。"""
+        _ = (during, lifecycle_context, exc)
+        self._cleanup_runtime()
+
     async def on_teardown(self) -> None:
-        self._active = False
-        self._cancel_timer()
+        self._cleanup_runtime()
 
     def _cancel_timer(self) -> None:
         if self._timer is not None:

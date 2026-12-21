@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0] - 2026-12-21
+
+### Changed
+
+- 适配 AUTO-MAS Core SDK `5.10.0b2.dev6` 工具箱插件协议：主插件类 `PeriodicEventReminderPlugin` 从 `BasePlugin` 迁移为 `ToolPlugin`，声明 `tool_type_key = "periodic_event_reminder"` 与 `decl = ToolDecl(tool_class=ToolEntry)`；继续保留 `config_class = PeriodicEventConfig` 与既有 `@plugin_route` 持久化路径，确保用户活动数据在停用/重载期间不丢失。
+- 补齐 `on_fail_cleanup` 失败回滚清理，避免启用或重载失败时残留定时器。
+- 移除顶层过时的 `PLUGIN_API_VERSION` 导出，更新 `auto-mas-core` 依赖约束为 `>=5.10.0b2.dev6,<5.11`，并在打包配置中补充 `ui/**/*`。
+
 ## [0.1.1] - 2026-12-18
 
 ### Changed

@@ -29,7 +29,7 @@
 
 ## 运行环境
 
-- AUTO-MAS：支持 `auto_mas_core>=5.10.0b1,<5.11` 与 `panelApi: 2`（`tools` 面板）的宿主版本
+- AUTO-MAS：支持 `auto_mas_core>=5.10.0b2.dev6,<5.11` 与 `ToolPlugin` / `panelApi: 2`（`tools` 面板）的宿主版本
 - Python：`>=3.12,<3.13`
 
 ## 行为约定
