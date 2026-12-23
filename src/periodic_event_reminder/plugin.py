@@ -1,4 +1,4 @@
-"""周期性活动推送插件入口：每日检查循环、当日补发、合并通知与去重落盘。"""
+"""周期性活动与月卡推送插件入口：每日检查循环、当日补发、分组合并通知与去重落盘。"""
 
 import asyncio
 from datetime import date, datetime
@@ -14,6 +14,7 @@ from .config import NEVER_DATE, EventEntry, PeriodicEventConfig
 from .reminder import (
     RETRY_INTERVAL_SECONDS,
     CheckOutcome,
+    build_reminder_notification,
     days_until_refresh,
     initial_check_delay,
     is_due,
@@ -25,7 +26,7 @@ logger = get_logger("周期活动提醒")
 
 
 class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
-    """登记各游戏按月或自定义天数刷新的周期活动，到期前三天提醒，确认完成后本周期不再提醒。
+    """登记各游戏周期活动与月卡：活动到期前三天提醒，月卡剩三天及到期当天提醒，合并推送。
 
     调度采用「定时器 + 短任务」链：检查是限时后台任务，等待间隔交由事件循环定时器，
     不长期占用后台任务槽位，停用或重载预检可随时通过。
@@ -118,7 +119,7 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
             self._schedule((next_at - now).total_seconds())
 
     async def check_and_send(self, *, automatic: bool = True) -> CheckOutcome:
-        """检查快到期（剩 3 天内且未确认完成）的活动并发送一条合并通知。"""
+        """检查快到期的周期活动与月卡，并发送一条分组合并通知。"""
         async with self._check_lock:
             return await self._check_and_send_locked(automatic=automatic)
 
@@ -130,21 +131,32 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
         due = self._due_entries(now.date(), automatic=automatic)
         if not due:
             return CheckOutcome()
+
+        event_lines: list[str] = []
+        card_lines: list[str] = []
+        for game_name, event, remaining in due:
+            raw_expire = event.Info.ExpireDate.date()
+            expire_date = None if raw_expire <= NEVER_DATE.date() else raw_expire
+            line = reminder_line(
+                game_name,
+                event.Info.Name,
+                remaining,
+                event.Info.RefreshDay,
+                event.Info.Note,
+                cycle_type=event.Info.CycleType,
+                interval_days=event.Info.IntervalDays,
+                expire_date=expire_date,
+            )
+            if event.Info.CycleType == "monthly_card":
+                card_lines.append(line)
+            else:
+                event_lines.append(line)
+
+        title, body_title, text = build_reminder_notification(event_lines, card_lines)
         payload = NotifyPayload(
-            title="周期活动到期提醒",
-            body_title="【周期活动到期提醒】",
-            text="\n".join(
-                reminder_line(
-                    game_name,
-                    event.Info.Name,
-                    remaining,
-                    event.Info.RefreshDay,
-                    event.Info.Note,
-                    cycle_type=event.Info.CycleType,
-                    interval_days=event.Info.IntervalDays,
-                )
-                for game_name, event, remaining in due
-            ),
+            title=title,
+            body_title=body_title,
+            text=text,
         )
         result = await Notify.send_global(
             payload,
@@ -155,9 +167,9 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
         )
         if not result.succeeded:
             if result.attempted == 0 and not result.failed:
-                logger.info("没有已启用的通知渠道，周期活动提醒稍后重试")
+                logger.info("没有已启用的通知渠道，周期活动与月卡提醒稍后重试")
             else:
-                logger.warning(f"周期活动提醒发送失败：{'、'.join(result.failed)}")
+                logger.warning(f"周期活动与月卡提醒发送失败：{'、'.join(result.failed)}")
             return CheckOutcome(
                 due_count=len(due), retry_seconds=RETRY_INTERVAL_SECONDS
             )
@@ -166,13 +178,13 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
                 for _, event, _ in due:
                     event.Notify.LastDate = now
                     await event.commit()
-        logger.info(f"周期活动到期提醒已发送：{len(due)} 条")
+        logger.info(f"周期活动与月卡到期提醒已发送：{len(due)} 条")
         return CheckOutcome(sent=True, due_count=len(due))
 
     def _due_entries(
         self, today: date, *, automatic: bool
     ) -> list[tuple[str, EventEntry, int]]:
-        """按登记顺序收集今天应提醒的活动及其距下次刷新剩余天数。"""
+        """按登记顺序收集今天应提醒的活动/月卡及其距下次刷新/到期剩余天数。"""
         due: list[tuple[str, EventEntry, int]] = []
         for game in self.config.Games.values():
             for event in game.Events.values():
@@ -186,6 +198,10 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
                 start_date = (
                     None if raw_start <= NEVER_DATE.date() else raw_start
                 )
+                raw_expire = event.Info.ExpireDate.date()
+                expire_date = (
+                    None if raw_expire <= NEVER_DATE.date() else raw_expire
+                )
                 if is_due(
                     event.Info.RefreshDay,
                     completed_cycle,
@@ -195,6 +211,7 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
                     cycle_type=event.Info.CycleType,
                     interval_days=event.Info.IntervalDays,
                     start_date=start_date,
+                    expire_date=expire_date,
                 ):
                     due.append(
                         (
@@ -206,6 +223,7 @@ class PeriodicEventReminderPlugin(PeriodicEventApi, ToolPlugin):
                                 cycle_type=event.Info.CycleType,
                                 interval_days=event.Info.IntervalDays,
                                 start_date=start_date,
+                                expire_date=expire_date,
                             ),
                         )
                     )

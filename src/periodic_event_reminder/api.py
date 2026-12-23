@@ -1,11 +1,11 @@
-"""插件 HTTP 接口：游戏/活动增删改查、确认完成（停止本周期提醒）、设置与立即检查。
+"""插件 HTTP 接口：游戏、周期活动与月卡增删改查、确认完成、月卡续费、设置与立即检查。
 
 路由经宿主通用网关挂载在 /api/plugin/periodic_event_reminder/*（不进 OpenAPI）；
 业务错误用 OutBase 信封表达（HTTP 200 + code），与宿主业务端点惯例一致。
 """
 
 import re
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -19,14 +19,21 @@ from starlette.responses import JSONResponse, Response
 
 from .config import NEVER_DATE, EventEntry, GameEntry, PeriodicEventConfig
 from .reminder import (
+    MAX_REMAINING_DAYS,
+    MAX_RENEW_DAYS,
+    MIN_REMAINING_DAYS,
+    MIN_RENEW_DAYS,
+    MONTHLY_CARD_RENEW_DAYS,
     CheckOutcome,
     CycleType,
     EventStatus,
+    build_reminder_notification,
     cycle_window,
     days_until_refresh,
     event_status,
     is_completed_in_cycle,
     reminder_line,
+    renew_monthly_card_date,
 )
 
 # ==================== 端点模型 ====================
@@ -58,7 +65,7 @@ class UidIn(BaseModel):
 
 class EventAddIn(BaseModel):
     gameUid: str = Field(description="所属游戏标识")
-    name: str = Field(min_length=1, max_length=50, description="活动名称")
+    name: str = Field(min_length=1, max_length=50, description="活动或月卡名称")
     cycleType: CycleType = Field(default="monthly", description="周期模式")
     refreshDay: int = Field(default=1, ge=1, le=31, description="每月刷新日（1-31）")
     intervalDays: int = Field(
@@ -66,6 +73,15 @@ class EventAddIn(BaseModel):
     )
     startDate: str | None = Field(
         default=None, description="自定义天数循环的起始基准日 YYYY-MM-DD"
+    )
+    expireDate: str | None = Field(
+        default=None, description="月卡到期日期 YYYY-MM-DD"
+    )
+    remainingDays: int | None = Field(
+        default=None,
+        ge=MIN_REMAINING_DAYS,
+        le=MAX_REMAINING_DAYS,
+        description="月卡当前剩余天数（0-3650）",
     )
     remindEnabled: bool = Field(default=True, description="是否开启倒计时提醒")
     note: str = Field(default="", max_length=100, description="备注")
@@ -77,12 +93,19 @@ class EventAddIn(BaseModel):
 
 
 class EventUpdateIn(BaseModel):
-    uid: str = Field(description="活动标识")
+    uid: str = Field(description="活动或月卡标识")
     name: str | None = Field(default=None, min_length=1, max_length=50)
     cycleType: CycleType | None = Field(default=None, description="周期模式")
     refreshDay: int | None = Field(default=None, ge=1, le=31)
     intervalDays: int | None = Field(default=None, ge=1, le=3650)
     startDate: str | None = Field(default=None, description="起始基准日 YYYY-MM-DD")
+    expireDate: str | None = Field(default=None, description="月卡到期日期 YYYY-MM-DD")
+    remainingDays: int | None = Field(
+        default=None,
+        ge=MIN_REMAINING_DAYS,
+        le=MAX_REMAINING_DAYS,
+        description="月卡当前剩余天数（0-3650）",
+    )
     remindEnabled: bool | None = Field(default=None, description="是否开启倒计时提醒")
     note: str | None = Field(default=None, max_length=100)
 
@@ -97,6 +120,16 @@ class EventCompleteIn(BaseModel):
     completed: bool = Field(default=True, description="是否确认本周期已完成")
 
 
+class EventRenewIn(BaseModel):
+    uid: str = Field(description="月卡标识")
+    days: int = Field(
+        default=MONTHLY_CARD_RENEW_DAYS,
+        ge=MIN_RENEW_DAYS,
+        le=MAX_RENEW_DAYS,
+        description="续费天数（默认 30 天）",
+    )
+
+
 class SettingsIn(BaseModel):
     enabled: bool | None = Field(default=None, description="提醒总开关")
     notifyTime: str | None = Field(default=None, description="每日提醒时间 HH:MM")
@@ -109,6 +142,7 @@ class EventView(BaseModel):
     refreshDay: int
     intervalDays: int
     startDate: str | None
+    expireDate: str | None
     remindEnabled: bool
     note: str
     cycleStart: str
@@ -202,16 +236,25 @@ def _parse_notify_time(value: str) -> datetime:
     return datetime(2000, 1, 1, hour, minute, tzinfo=UTC8)
 
 
-def _parse_start_date(value: str) -> datetime:
+def _parse_iso_date(value: str, label: str) -> datetime:
     try:
         parsed = date.fromisoformat(value.strip())
     except ValueError:
-        raise _ApiError(400, "起始日期格式应为 YYYY-MM-DD") from None
+        raise _ApiError(400, f"{label}格式应为 YYYY-MM-DD") from None
     return datetime(parsed.year, parsed.month, parsed.day, tzinfo=UTC8)
+
+
+def _date_to_dt(value: date) -> datetime:
+    return datetime(value.year, value.month, value.day, tzinfo=UTC8)
 
 
 def _event_start_date(event: EventEntry) -> date | None:
     raw = event.Info.StartDate.date()
+    return None if raw <= NEVER_DATE.date() else raw
+
+
+def _event_expire_date(event: EventEntry) -> date | None:
+    raw = event.Info.ExpireDate.date()
     return None if raw <= NEVER_DATE.date() else raw
 
 
@@ -220,12 +263,14 @@ def _event_view(event: EventEntry, today: date) -> EventView:
     refresh_day = event.Info.RefreshDay
     interval_days = event.Info.IntervalDays
     start_date = _event_start_date(event)
+    expire_date = _event_expire_date(event)
     cycle_start, next_refresh = cycle_window(
         refresh_day,
         today,
         cycle_type=cycle_type,
         interval_days=interval_days,
         start_date=start_date,
+        expire_date=expire_date,
     )
     raw_completed = event.Status.CompletedCycle.date()
     completed_cycle = None if raw_completed <= NEVER_DATE.date() else raw_completed
@@ -237,6 +282,7 @@ def _event_view(event: EventEntry, today: date) -> EventView:
         refreshDay=refresh_day,
         intervalDays=interval_days,
         startDate=None if start_date is None else start_date.isoformat(),
+        expireDate=next_refresh.isoformat() if cycle_type == "monthly_card" else None,
         remindEnabled=event.Info.RemindEnabled,
         note=event.Info.Note,
         cycleStart=cycle_start.isoformat(),
@@ -247,6 +293,7 @@ def _event_view(event: EventEntry, today: date) -> EventView:
             cycle_type=cycle_type,
             interval_days=interval_days,
             start_date=start_date,
+            expire_date=expire_date,
         ),
         completed=is_completed_in_cycle(
             refresh_day,
@@ -255,8 +302,13 @@ def _event_view(event: EventEntry, today: date) -> EventView:
             cycle_type=cycle_type,
             interval_days=interval_days,
             start_date=start_date,
+            expire_date=expire_date,
         ),
-        completedCycle=None if completed_cycle is None else completed_cycle.isoformat(),
+        completedCycle=(
+            None
+            if cycle_type == "monthly_card" or completed_cycle is None
+            else completed_cycle.isoformat()
+        ),
         status=event_status(
             refresh_day,
             completed_cycle,
@@ -265,6 +317,7 @@ def _event_view(event: EventEntry, today: date) -> EventView:
             cycle_type=cycle_type,
             interval_days=interval_days,
             start_date=start_date,
+            expire_date=expire_date,
         ),
         lastNotifyDate=None if last <= NEVER_DATE.date() else last.isoformat(),
     )
@@ -301,7 +354,7 @@ class PeriodicEventApi:
 
     @plugin_route("/state")
     async def state(self) -> Response:
-        """整棵登记树 + 派生量（当前周期、下次刷新、剩余天数、状态）+ 设置。"""
+        """整棵登记树 + 派生量（当前周期、下次刷新/到期、剩余天数、状态）+ 设置。"""
         today = datetime.now(tz=UTC8).date()
         settings = self.config.Settings
         return _ok(
@@ -358,7 +411,7 @@ class PeriodicEventApi:
 
     @plugin_route("/game/rename", methods=["POST"])
     async def game_rename(self, request: Request) -> Response:
-        """重命名游戏，不影响名下活动与完成记录。"""
+        """重命名游戏，不影响名下活动与月卡记录。"""
         try:
             body = await _parse_body(request, GameRenameIn)
             game = self._game(body.uid)
@@ -375,7 +428,7 @@ class PeriodicEventApi:
 
     @plugin_route("/game/remove", methods=["POST"])
     async def game_remove(self, request: Request) -> Response:
-        """删除游戏并级联删除名下活动。"""
+        """删除游戏并级联删除名下活动与月卡。"""
         try:
             body = await _parse_body(request, UidIn)
             game = self._game(body.uid)
@@ -387,17 +440,30 @@ class PeriodicEventApi:
 
     @plugin_route("/event/add", methods=["POST"])
     async def event_add(self, request: Request) -> Response:
-        """在指定游戏下新增周期活动。"""
+        """在指定游戏下新增周期活动或月卡。"""
         try:
             body = await _parse_body(request, EventAddIn)
             game = self._game(body.gameUid)
+            today = datetime.now(tz=UTC8).date()
             if body.startDate:
-                start_dt = _parse_start_date(body.startDate)
+                start_dt = _parse_iso_date(body.startDate, "起始日期")
             elif body.cycleType == "interval":
-                today = datetime.now(tz=UTC8).date()
-                start_dt = datetime(today.year, today.month, today.day, tzinfo=UTC8)
+                start_dt = _date_to_dt(today)
             else:
                 start_dt = NEVER_DATE
+
+            if body.cycleType == "monthly_card":
+                if body.expireDate:
+                    expire_dt = _parse_iso_date(body.expireDate, "到期日期")
+                elif body.remainingDays is not None:
+                    expire_dt = _date_to_dt(today + timedelta(days=body.remainingDays))
+                else:
+                    expire_dt = _date_to_dt(
+                        today + timedelta(days=MONTHLY_CARD_RENEW_DAYS)
+                    )
+            else:
+                expire_dt = NEVER_DATE
+
             uid = game.Events.add(
                 EventEntry,
                 payload={
@@ -407,19 +473,21 @@ class PeriodicEventApi:
                         "RefreshDay": body.refreshDay,
                         "IntervalDays": body.intervalDays,
                         "StartDate": start_dt,
+                        "ExpireDate": expire_dt,
                         "RemindEnabled": body.remindEnabled,
                         "Note": body.note,
                     }
                 },
             )
             await game.Events.commit()
-            return _ok(UidOut(data=str(uid), message="活动已添加"))
+            message = "月卡已添加" if body.cycleType == "monthly_card" else "活动已添加"
+            return _ok(UidOut(data=str(uid), message=message))
         except _ApiError as error:
             return _error(error)
 
     @plugin_route("/event/update", methods=["POST"])
     async def event_update(self, request: Request) -> Response:
-        """局部更新活动；若周期规则变更，重置完成周期与今日去重标记。"""
+        """局部更新活动或月卡；若周期/到期规则变更，重置完成周期与今日去重标记。"""
         try:
             body = await _parse_body(request, EventUpdateIn)
             _, event = self._event(body.uid)
@@ -451,7 +519,7 @@ class PeriodicEventApi:
                 event.Info.IntervalDays = changes["intervalDays"]
                 rule_changed = True
             if changes.get("startDate") is not None:
-                parsed_start = _parse_start_date(changes["startDate"])
+                parsed_start = _parse_iso_date(changes["startDate"], "起始日期")
                 if parsed_start.date() != event.Info.StartDate.date():
                     event.Info.StartDate = parsed_start
                     rule_changed = True
@@ -460,8 +528,29 @@ class PeriodicEventApi:
                 and event.Info.StartDate.date() <= NEVER_DATE.date()
             ):
                 today = datetime.now(tz=UTC8).date()
-                event.Info.StartDate = datetime(
-                    today.year, today.month, today.day, tzinfo=UTC8
+                event.Info.StartDate = _date_to_dt(today)
+                rule_changed = True
+
+            if changes.get("expireDate") is not None:
+                parsed_expire = _parse_iso_date(changes["expireDate"], "到期日期")
+                if parsed_expire.date() != event.Info.ExpireDate.date():
+                    event.Info.ExpireDate = parsed_expire
+                    rule_changed = True
+            elif changes.get("remainingDays") is not None:
+                today = datetime.now(tz=UTC8).date()
+                parsed_expire = _date_to_dt(
+                    today + timedelta(days=changes["remainingDays"])
+                )
+                if parsed_expire.date() != event.Info.ExpireDate.date():
+                    event.Info.ExpireDate = parsed_expire
+                    rule_changed = True
+            elif (
+                event.Info.CycleType == "monthly_card"
+                and event.Info.ExpireDate.date() <= NEVER_DATE.date()
+            ):
+                today = datetime.now(tz=UTC8).date()
+                event.Info.ExpireDate = _date_to_dt(
+                    today + timedelta(days=MONTHLY_CARD_RENEW_DAYS)
                 )
                 rule_changed = True
 
@@ -469,7 +558,7 @@ class PeriodicEventApi:
                 event.Status.CompletedCycle = NEVER_DATE
                 event.Notify.LastDate = NEVER_DATE
             await event.commit()
-            return _ok(OutBase(message="活动已更新"))
+            return _ok(OutBase(message="已更新"))
         except _ApiError as error:
             return _error(error)
 
@@ -479,6 +568,8 @@ class PeriodicEventApi:
         try:
             body = await _parse_body(request, EventCompleteIn)
             _, event = self._event(body.uid)
+            if event.Info.CycleType == "monthly_card":
+                raise _ApiError(400, "月卡请使用续费操作")
             if body.completed:
                 today = datetime.now(tz=UTC8).date()
                 cycle_start, _ = cycle_window(
@@ -499,25 +590,64 @@ class PeriodicEventApi:
         except _ApiError as error:
             return _error(error)
 
+    @plugin_route("/event/renew", methods=["POST"])
+    async def event_renew(self, request: Request) -> Response:
+        """为月卡续费（默认 +30 天）：未过期在原到期日顺延，已过期从今日重新起算。"""
+        try:
+            body = await _parse_body(request, EventRenewIn)
+            _, event = self._event(body.uid)
+            if event.Info.CycleType != "monthly_card":
+                raise _ApiError(400, "仅月卡支持续费操作")
+            today = datetime.now(tz=UTC8).date()
+            new_expire = renew_monthly_card_date(
+                _event_expire_date(event), today, days=body.days
+            )
+            event.Info.ExpireDate = _date_to_dt(new_expire)
+            event.Notify.LastDate = NEVER_DATE
+            await event.commit()
+            return _ok(
+                OutBase(
+                    message=f"已续费 {body.days} 天，到期日更新为 {new_expire.isoformat()}"
+                )
+            )
+        except _ApiError as error:
+            return _error(error)
+
     @plugin_route("/event/remove", methods=["POST"])
     async def event_remove(self, request: Request) -> Response:
-        """删除单个活动。"""
+        """删除单个活动或月卡。"""
         try:
             body = await _parse_body(request, UidIn)
             game, event = self._event(body.uid)
             game.Events.remove(uid=event.uid)
             await game.Events.commit()
-            return _ok(OutBase(message="活动已删除"))
+            return _ok(OutBase(message="记录已删除"))
         except _ApiError as error:
             return _error(error)
 
     @plugin_route("/test-notification", methods=["POST"])
     async def test_notification(self) -> Response:
         """用示例正文测试全局渠道，不读取或更新活动记录。"""
+        today = datetime.now(tz=UTC8).date()
+        title, body_title, text = build_reminder_notification(
+            [reminder_line("示例游戏", "深渊挑战", 3, 1, "这是一条测试通知")],
+            [
+                reminder_line(
+                    "示例游戏",
+                    "月卡",
+                    2,
+                    1,
+                    "测试月卡提醒",
+                    cycle_type="monthly_card",
+                    expire_date=today + timedelta(days=2),
+                )
+            ],
+        )
         result = await Notify.send_global(
             NotifyPayload(
-                title="周期活动到期提醒（测试）",
-                text=reminder_line("示例游戏", "深渊挑战", 3, 1, "这是一条测试通知"),
+                title=f"{title}（测试）",
+                body_title=f"【{title}（测试）】",
+                text=text,
             ),
             include_system=True,
             empty_policy="skip",

@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-periodic-event-reminder"
-version = "0.2.0"
-description = "AUTO-MAS 周期性活动推送插件：支持按月固定日与自定义天数循环周期，到期前三天提醒，确认完成后本周期不再提醒"
+version = "0.2.1"
+description = "AUTO-MAS 周期性活动与月卡推送插件：支持按月固定日、自定义天数循环周期与月卡到期提醒，支持确认完成与一键续费30天"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.12,<3.13"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 authors = [{ name = "悠闲小子" }, { name = "逗芽" }]
 keywords = ["auto-mas-plugin", "auto-mas-id:periodic_event_reminder"]

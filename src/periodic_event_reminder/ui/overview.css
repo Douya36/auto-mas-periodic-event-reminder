@@ -34,4 +34,17 @@
     min-width: 96px;
     justify-content: center;
   }
+
+  .per-card-tag {
+    margin-inline-end: 0;
+  }
+
+  .per-due-today {
+    color: var(--ant-color-warning-text);
+    font-weight: 500;
+  }
+
+  .per-expired-text {
+    color: var(--ant-color-error);
+  }
 }

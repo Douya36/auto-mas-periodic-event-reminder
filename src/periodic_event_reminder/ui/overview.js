@@ -2,9 +2,16 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
   const { vue, antd, ui, icons } = globalThis.__AUTO_MAS_HOST__
   const { computed, defineComponent, h, onMounted, ref } = vue
 
-  const STATUS_TONE = { normal: 'neutral', reminding: 'warning', completed: 'success', muted: 'neutral' }
+  const STATUS_TONE = {
+    normal: 'neutral',
+    reminding: 'warning',
+    completed: 'success',
+    muted: 'neutral',
+    expired: 'error',
+  }
   const UTC8_OFFSET_MS = 8 * 60 * 60 * 1000
   const DAY_MS = 24 * 60 * 60 * 1000
+  const DEFAULT_CARD_DAYS = 30
 
   function todayUtc8Parts() {
     const now = new Date(Date.now() + UTC8_OFFSET_MS)
@@ -15,6 +22,11 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
     }
   }
 
+  function todayUtcMs() {
+    const today = todayUtc8Parts()
+    return Date.UTC(today.year, today.month - 1, today.day)
+  }
+
   function daysInMonth(year, month) {
     return new Date(Date.UTC(year, month, 0)).getUTCDate()
   }
@@ -23,6 +35,11 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
     const mm = String(month).padStart(2, '0')
     const dd = String(day).padStart(2, '0')
     return `${year}-${mm}-${dd}`
+  }
+
+  function todayIso() {
+    const today = todayUtc8Parts()
+    return formatYmd(today.year, today.month, today.day)
   }
 
   function shiftMonth(year, month, delta) {
@@ -54,6 +71,14 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
     return parseYmdParts(iso)?.utc ?? null
   }
 
+  function utcMsToIso(utcMs) {
+    return new Date(utcMs).toISOString().slice(0, 10)
+  }
+
+  function addDaysFromToday(days) {
+    return utcMsToIso(todayUtcMs() + days * DAY_MS)
+  }
+
   function refreshDayToPickerDate(refreshDay) {
     const today = todayUtc8Parts()
     const clampedDay = Math.min(31, Math.max(1, Number(refreshDay) || 1))
@@ -69,13 +94,16 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
     return typeof value === 'string' ? value : value?.format?.('YYYY-MM-DD') || ''
   }
 
-  function utcMsToIso(utcMs) {
-    return new Date(utcMs).toISOString().slice(0, 10)
-  }
-
   function previewCycle(modal) {
     const today = todayUtc8Parts()
     const todayUtc = Date.UTC(today.year, today.month - 1, today.day)
+
+    if (modal.cycleType === 'monthly_card') {
+      const expireUtc = parseYmdUtc(modal.expireDate)
+      if (expireUtc === null) return null
+      const remaining = Math.round((expireUtc - todayUtc) / DAY_MS)
+      return { expireDate: utcMsToIso(expireUtc), remaining, overdue: Math.abs(remaining) }
+    }
 
     if (modal.cycleType === 'interval') {
       const days = modal.intervalDays
@@ -141,6 +169,9 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
         refreshDate: '',
         intervalDays: 7,
         startDate: '',
+        remainingDays: DEFAULT_CARD_DAYS,
+        expireDate: '',
+        remainingDaysChanged: false,
         remindEnabled: true,
         note: '',
       })
@@ -241,29 +272,30 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
       }
       const removeGame = game => run('/game/remove', { uid: game.uid }, 'saved')
 
-      function todayIso() {
-        const today = todayUtc8Parts()
-        return formatYmd(today.year, today.month, today.day)
-      }
-
-      const openAddEvent = game => {
+      const openAddEvent = (game, initialCycleType = 'monthly') => {
         eventModal.value = {
           open: true,
           mode: 'add',
           gameUid: game.uid,
           uid: '',
           name: '',
-          cycleType: 'monthly',
+          cycleType: initialCycleType,
           refreshDay: 1,
           refreshDate: refreshDayToPickerDate(1),
           intervalDays: 7,
           startDate: todayIso(),
+          remainingDays: DEFAULT_CARD_DAYS,
+          expireDate: addDaysFromToday(DEFAULT_CARD_DAYS),
+          remainingDaysChanged: true,
           remindEnabled: true,
           note: '',
         }
       }
       const openEditEvent = (game, item) => {
         const refreshDay = item.refreshDay ?? 1
+        const isCard = item.cycleType === 'monthly_card'
+        const expireDate = item.expireDate || addDaysFromToday(DEFAULT_CARD_DAYS)
+        const remaining = isCard && typeof item.daysRemaining === 'number' ? item.daysRemaining : DEFAULT_CARD_DAYS
         eventModal.value = {
           open: true,
           mode: 'edit',
@@ -275,6 +307,9 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           refreshDate: refreshDayToPickerDate(refreshDay),
           intervalDays: item.intervalDays ?? 7,
           startDate: item.startDate || todayIso(),
+          remainingDays: Math.max(0, remaining),
+          expireDate,
+          remainingDaysChanged: !isCard,
           remindEnabled: item.remindEnabled !== false,
           note: item.note,
         }
@@ -284,6 +319,15 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
       const eventFormInvalid = computed(() => {
         const modal = eventModal.value
         if (!modal.name.trim()) return true
+        if (modal.cycleType === 'monthly_card') {
+          return (
+            modal.remainingDays == null ||
+            !Number.isInteger(modal.remainingDays) ||
+            modal.remainingDays < 0 ||
+            modal.remainingDays > 3650 ||
+            !parseYmdParts(modal.expireDate)
+          )
+        }
         if (modal.cycleType === 'interval') {
           return modal.intervalDays == null || !modal.startDate
         }
@@ -300,6 +344,14 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           refreshDay: modal.refreshDay ?? 1,
           intervalDays: modal.intervalDays ?? 7,
           startDate: modal.cycleType === 'interval' ? modal.startDate : undefined,
+          expireDate:
+            modal.cycleType === 'monthly_card' && !modal.remainingDaysChanged
+              ? modal.expireDate
+              : undefined,
+          remainingDays:
+            modal.cycleType === 'monthly_card' && modal.remainingDaysChanged
+              ? modal.remainingDays
+              : undefined,
           remindEnabled: modal.remindEnabled,
           note: modal.note,
         }
@@ -317,7 +369,21 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           completed ? 'event.completedSuccess' : 'event.reopenedSuccess'
         )
 
+      const renewMonthlyCard = item =>
+        run('/event/renew', { uid: item.uid, days: DEFAULT_CARD_DAYS })
+
       const removeEvent = item => run('/event/remove', { uid: item.uid }, 'saved')
+
+      function statusLabel(record) {
+        if (record.cycleType === 'monthly_card') {
+          if (record.status === 'expired') return t('status.expired')
+          if (record.status === 'reminding') {
+            return record.daysRemaining === 0 ? t('status.dueToday') : t('status.expiringSoon')
+          }
+          if (record.status === 'normal') return t('status.activeCard')
+        }
+        return t(`status.${record.status}`)
+      }
 
       const columnsFor = game =>
         computed(() => [
@@ -327,13 +393,15 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
             key: 'cycleRule',
             width: 120,
             customRender: ({ record }) =>
-              h(
-                'span',
-                { class: 'per-tabular' },
-                record.cycleType === 'interval'
-                  ? t('event.intervalDaysValue', { days: record.intervalDays })
-                  : t('event.refreshDayValue', { day: record.refreshDay })
-              ),
+              record.cycleType === 'monthly_card'
+                ? h(antd.Tag, { color: 'blue', class: 'per-card-tag' }, { default: () => t('event.cycleMonthlyCard') })
+                : h(
+                    'span',
+                    { class: 'per-tabular' },
+                    record.cycleType === 'interval'
+                      ? t('event.intervalDaysValue', { days: record.intervalDays })
+                      : t('event.refreshDayValue', { day: record.refreshDay })
+                  ),
           },
           {
             title: t('event.nextRefresh'),
@@ -346,9 +414,26 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           {
             title: t('event.daysRemaining'),
             key: 'daysRemaining',
-            width: 95,
-            customRender: ({ record }) =>
-              h('span', { class: 'per-tabular' }, t('event.daysRemainingValue', { days: record.daysRemaining })),
+            width: 105,
+            customRender: ({ record }) => {
+              if (record.cycleType === 'monthly_card') {
+                if (record.daysRemaining === 0) {
+                  return h('span', { class: 'per-tabular per-due-today' }, t('card.dueToday'))
+                }
+                if (record.daysRemaining < 0) {
+                  return h(
+                    'span',
+                    { class: 'per-tabular per-expired-text' },
+                    t('card.expiredDaysValue', { days: Math.abs(record.daysRemaining) })
+                  )
+                }
+              }
+              return h(
+                'span',
+                { class: 'per-tabular' },
+                t('event.daysRemainingValue', { days: record.daysRemaining })
+              )
+            },
           },
           {
             title: t('event.note'),
@@ -366,43 +451,57 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
               h(
                 ui.StatusChip,
                 { tone: STATUS_TONE[record.status] || 'neutral' },
-                { default: () => t(`status.${record.status}`) }
+                { default: () => statusLabel(record) }
               ),
           },
           {
             title: t('event.actions'),
             key: 'actions',
-            width: 240,
+            width: 245,
             customRender: ({ record }) =>
               h(antd.Space, { size: 4 }, {
                 default: () => [
-                  record.completed
+                  record.cycleType === 'monthly_card'
                     ? h(
-                        antd.Button,
-                        {
-                          class: 'per-complete-btn',
-                          type: 'default',
-                          size: 'small',
-                          icon: h(icons.CloseOutlined),
-                          disabled: busy.value,
-                          'aria-label': t('event.undoComplete'),
-                          onClick: () => void setEventCompleted(record, false),
-                        },
-                        { default: () => t('event.undoComplete') }
-                      )
-                    : h(
                         antd.Button,
                         {
                           class: 'per-complete-btn',
                           type: 'primary',
                           size: 'small',
-                          icon: h(icons.CheckOutlined),
+                          icon: h(icons.ReloadOutlined),
                           disabled: busy.value,
-                          'aria-label': t('event.confirmComplete'),
-                          onClick: () => void setEventCompleted(record, true),
+                          'aria-label': t('card.renew30'),
+                          onClick: () => void renewMonthlyCard(record),
                         },
-                        { default: () => t('event.confirmComplete') }
-                      ),
+                        { default: () => t('card.renew30') }
+                      )
+                    : record.completed
+                      ? h(
+                          antd.Button,
+                          {
+                            class: 'per-complete-btn',
+                            type: 'default',
+                            size: 'small',
+                            icon: h(icons.CloseOutlined),
+                            disabled: busy.value,
+                            'aria-label': t('event.undoComplete'),
+                            onClick: () => void setEventCompleted(record, false),
+                          },
+                          { default: () => t('event.undoComplete') }
+                        )
+                      : h(
+                          antd.Button,
+                          {
+                            class: 'per-complete-btn',
+                            type: 'primary',
+                            size: 'small',
+                            icon: h(icons.CheckOutlined),
+                            disabled: busy.value,
+                            'aria-label': t('event.confirmComplete'),
+                            onClick: () => void setEventCompleted(record, true),
+                          },
+                          { default: () => t('event.confirmComplete') }
+                        ),
                   h(
                     antd.Button,
                     {
@@ -419,7 +518,10 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                     {
                       risk: 'low',
                       tone: 'danger',
-                      title: t('event.deleteConfirm', { name: record.name }),
+                      title:
+                        record.cycleType === 'monthly_card'
+                          ? t('card.deleteConfirm', { name: record.name })
+                          : t('event.deleteConfirm', { name: record.name }),
                       type: 'link',
                       size: 'small',
                       disabled: busy.value,
@@ -508,9 +610,18 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                     {
                       size: 'small',
                       disabled: busy.value,
-                      onClick: () => openAddEvent(game),
+                      onClick: () => openAddEvent(game, 'monthly'),
                     },
                     { default: () => t('event.add') }
+                  ),
+                  h(
+                    antd.Button,
+                    {
+                      size: 'small',
+                      disabled: busy.value,
+                      onClick: () => openAddEvent(game, 'monthly_card'),
+                    },
+                    { default: () => t('card.add') }
                   ),
                   h(
                     antd.Button,
@@ -546,7 +657,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                 rowKey: 'uid',
                 pagination: false,
                 tableLayout: 'fixed',
-                scroll: { x: 860 },
+                scroll: { x: 875 },
               }),
           }
         )
@@ -618,8 +729,38 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
           onChange: val => onSelect(extractIsoDate(val)),
         })
 
-      const renderEventModal = () =>
-        h(
+      const renderCardPreview = () => {
+        const preview = cyclePreview.value
+        if (!preview) return null
+        if (preview.remaining < 0) {
+          return h(
+            'p',
+            { class: 'per-cycle-preview per-expired-text' },
+            t('card.previewExpired', preview)
+          )
+        }
+        if (preview.remaining === 0) {
+          return h(
+            'p',
+            { class: 'per-cycle-preview per-due-today' },
+            t('card.previewToday', preview)
+          )
+        }
+        return h('p', { class: 'per-cycle-preview' }, t('card.previewActive', preview))
+      }
+
+      const renderEventModal = () => {
+        const isCard = eventModal.value.cycleType === 'monthly_card'
+        const modalTitle =
+          eventModal.value.mode === 'add'
+            ? isCard
+              ? t('card.add')
+              : t('event.add')
+            : isCard
+              ? t('card.edit')
+              : t('event.edit')
+
+        return h(
           ui.AppModal,
           {
             open: eventModal.value.open,
@@ -627,7 +768,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
             footer: 'confirm',
             submitting: busy.value,
             okDisabled: eventFormInvalid.value,
-            title: eventModal.value.mode === 'add' ? t('event.add') : t('event.edit'),
+            title: modalTitle,
             'onUpdate:open': value => {
               eventModal.value.open = value
             },
@@ -637,12 +778,12 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
             default: () =>
               h(antd.Form, { layout: 'vertical' }, {
                 default: () => [
-                  h(antd.FormItem, { label: t('event.name') }, {
+                  h(antd.FormItem, { label: isCard ? t('card.name') : t('event.name') }, {
                     default: () =>
                       h(antd.Input, {
                         value: eventModal.value.name,
                         maxlength: 50,
-                        placeholder: t('event.namePlaceholder'),
+                        placeholder: isCard ? t('card.namePlaceholder') : t('event.namePlaceholder'),
                         'onUpdate:value': value => {
                           eventModal.value.name = value
                         },
@@ -657,6 +798,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                         options: [
                           { label: t('event.cycleMonthly'), value: 'monthly' },
                           { label: t('event.cycleInterval'), value: 'interval' },
+                          { label: t('event.cycleMonthlyCard'), value: 'monthly_card' },
                         ],
                         'onUpdate:value': value => {
                           eventModal.value.cycleType = value
@@ -664,78 +806,111 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
                             eventModal.value.startDate = todayIso()
                           } else if (value === 'monthly' && !eventModal.value.refreshDate) {
                             eventModal.value.refreshDate = refreshDayToPickerDate(eventModal.value.refreshDay)
+                          } else if (value === 'monthly_card' && !eventModal.value.expireDate) {
+                            eventModal.value.remainingDays = DEFAULT_CARD_DAYS
+                            eventModal.value.expireDate = addDaysFromToday(DEFAULT_CARD_DAYS)
+                            eventModal.value.remainingDaysChanged = true
                           }
                         },
                       }),
                   }),
-                  ...(eventModal.value.cycleType === 'interval'
+                  ...(isCard
                     ? [
                         h(
                           antd.FormItem,
-                          { label: t('event.intervalDays'), extra: t('event.intervalDaysHint') },
-                          {
-                            default: () =>
-                              h(ui.NumberStepper, {
-                                modelValue: eventModal.value.intervalDays,
-                                min: 1,
-                                max: 3650,
-                                precision: 0,
-                                ariaLabel: t('event.intervalDays'),
-                                'onUpdate:modelValue': value => {
-                                  eventModal.value.intervalDays = value
-                                },
-                              }),
-                          }
-                        ),
-                        h(
-                          antd.FormItem,
-                          { label: t('event.startDate'), extra: t('event.startDateHint') },
+                          { label: t('card.remainingDays'), extra: t('card.remainingDaysHint') },
                           {
                             default: () => [
-                              renderDatePicker(eventModal.value.startDate, iso => {
-                                eventModal.value.startDate = iso
+                              h(ui.NumberStepper, {
+                                modelValue: eventModal.value.remainingDays,
+                                min: 0,
+                                max: 3650,
+                                precision: 0,
+                                ariaLabel: t('card.remainingDays'),
+                                'onUpdate:modelValue': value => {
+                                  eventModal.value.remainingDays = value
+                                  eventModal.value.remainingDaysChanged = true
+                                  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+                                    eventModal.value.expireDate = addDaysFromToday(value)
+                                  }
+                                },
                               }),
-                              cyclePreview.value
-                                ? h(
-                                    'p',
-                                    { class: 'per-cycle-preview' },
-                                    t('event.cyclePreview', cyclePreview.value)
-                                  )
-                                : null,
+                              renderCardPreview(),
                             ],
                           }
                         ),
                       ]
-                    : [
-                        h(
-                          antd.FormItem,
-                          { label: t('event.refreshDay'), extra: t('event.refreshDayHint') },
-                          {
-                            default: () => [
-                              renderDatePicker(eventModal.value.refreshDate, iso => {
-                                eventModal.value.refreshDate = iso
-                                const parts = parseYmdParts(iso)
-                                if (parts) {
-                                  eventModal.value.refreshDay = parts.day
-                                }
-                              }),
-                              cyclePreview.value
-                                ? h(
-                                    'p',
-                                    { class: 'per-cycle-preview' },
-                                    t('event.refreshDayPreview', {
-                                      day: eventModal.value.refreshDay,
-                                      ...cyclePreview.value,
-                                    })
-                                  )
-                                : null,
-                            ],
-                          }
-                        ),
-                      ]),
+                    : eventModal.value.cycleType === 'interval'
+                      ? [
+                          h(
+                            antd.FormItem,
+                            { label: t('event.intervalDays'), extra: t('event.intervalDaysHint') },
+                            {
+                              default: () =>
+                                h(ui.NumberStepper, {
+                                  modelValue: eventModal.value.intervalDays,
+                                  min: 1,
+                                  max: 3650,
+                                  precision: 0,
+                                  ariaLabel: t('event.intervalDays'),
+                                  'onUpdate:modelValue': value => {
+                                    eventModal.value.intervalDays = value
+                                  },
+                                }),
+                            }
+                          ),
+                          h(
+                            antd.FormItem,
+                            { label: t('event.startDate'), extra: t('event.startDateHint') },
+                            {
+                              default: () => [
+                                renderDatePicker(eventModal.value.startDate, iso => {
+                                  eventModal.value.startDate = iso
+                                }),
+                                cyclePreview.value
+                                  ? h(
+                                      'p',
+                                      { class: 'per-cycle-preview' },
+                                      t('event.cyclePreview', cyclePreview.value)
+                                    )
+                                  : null,
+                              ],
+                            }
+                          ),
+                        ]
+                      : [
+                          h(
+                            antd.FormItem,
+                            { label: t('event.refreshDay'), extra: t('event.refreshDayHint') },
+                            {
+                              default: () => [
+                                renderDatePicker(eventModal.value.refreshDate, iso => {
+                                  eventModal.value.refreshDate = iso
+                                  const parts = parseYmdParts(iso)
+                                  if (parts) {
+                                    eventModal.value.refreshDay = parts.day
+                                  }
+                                }),
+                                cyclePreview.value
+                                  ? h(
+                                      'p',
+                                      { class: 'per-cycle-preview' },
+                                      t('event.refreshDayPreview', {
+                                        day: eventModal.value.refreshDay,
+                                        ...cyclePreview.value,
+                                      })
+                                    )
+                                  : null,
+                              ],
+                            }
+                          ),
+                        ]),
                   h(
                     antd.FormItem,
-                    { label: t('event.remindEnabled'), extra: t('event.remindEnabledHint') },
+                    {
+                      label: t('event.remindEnabled'),
+                      extra: isCard ? t('card.remindEnabledHint') : t('event.remindEnabledHint'),
+                    },
                     {
                       default: () =>
                         h(antd.Switch, {
@@ -761,6 +936,7 @@ globalThis.__AUTO_MAS_PLUGIN_MODULE__ = (function () {
               }),
           }
         )
+      }
 
       onMounted(() => void load())
 

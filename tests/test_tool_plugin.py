@@ -272,6 +272,18 @@ async def test_tool_runtime_reload_keeps_tool_uid_and_event_data(
     completed_at = datetime(2026, 12, 15, tzinfo=UTC8)
     config.Games[game_uid].Events[event_uid].Status.CompletedCycle = completed_at
     await config.Games[game_uid].Events[event_uid].commit()
+    card_uid = config.Games[game_uid].Events.add(
+        EventEntry,
+        payload={
+            "Info": {
+                "Name": "绳网会员",
+                "CycleType": "monthly_card",
+                "ExpireDate": datetime(2027, 1, 15, tzinfo=UTC8),
+                "Note": "月卡测试",
+            }
+        },
+    )
+    await config.Games[game_uid].Events.commit()
 
     record = PluginRecord.build(info={"plugin_name": "periodic_event_reminder"})
     group1 = BackgroundTaskManager.register_group(
@@ -318,6 +330,10 @@ async def test_tool_runtime_reload_keeps_tool_uid_and_event_data(
         assert restored_event.Info.CycleType == "interval"
         assert restored_event.Info.IntervalDays == 14
         assert restored_event.Status.CompletedCycle.date() == completed_at.date()
+        restored_card = reloaded_cfg.Games[game_uid].Events[card_uid]
+        assert restored_card.Info.Name == "绳网会员"
+        assert restored_card.Info.CycleType == "monthly_card"
+        assert restored_card.Info.ExpireDate.date() == datetime(2027, 1, 15, tzinfo=UTC8).date()
 
         record.info.lifecycle_context = LifecycleContext.NORMAL.value
         await plugin_new.system_disable()
