@@ -15,6 +15,7 @@ from starlette.requests import Request
 from periodic_event_reminder.config import NEVER_DATE, PeriodicEventConfig
 from periodic_event_reminder.plugin import PeriodicEventReminderPlugin
 from periodic_event_reminder.reminder import (
+    build_reminder_notification,
     cycle_window,
     days_until_refresh,
     effective_refresh_date,
@@ -24,6 +25,7 @@ from periodic_event_reminder.reminder import (
     is_due,
     next_notify_time,
     reminder_line,
+    renew_monthly_card_date,
 )
 
 
@@ -357,6 +359,220 @@ def test_api_switch_cycle_type_and_interval_notifications(tmp_path: Path) -> Non
                 # 确认完成后本轮不再提醒
                 await plugin.event_complete(_make_request({"uid": event_uid, "completed": True}))
                 assert _json_body(await plugin.check_now())["data"]["result"] == "nothing-due"
+        finally:
+            await plugin.on_disable()
+            await _release_config(config)
+
+    asyncio.run(scenario())
+
+
+def test_monthly_card_pure_logic_and_grouped_notification() -> None:
+    expire = date(2026, 12, 31)
+
+    # 剩余 4 天不提醒；剩余 3 / 2 / 1 / 0 天（到期当天）进入提醒窗口；次日已过期停止提醒
+    assert days_until_refresh(1, date(2026, 12, 27), cycle_type="monthly_card", expire_date=expire) == 4
+    assert event_status(1, None, date(2026, 12, 27), cycle_type="monthly_card", expire_date=expire) == "normal"
+    assert not is_due(1, None, date(2026, 12, 27), None, cycle_type="monthly_card", expire_date=expire)
+
+    for day, expected_rem in [(28, 3), (29, 2), (30, 1), (31, 0)]:
+        d = date(2026, 12, day)
+        assert days_until_refresh(1, d, cycle_type="monthly_card", expire_date=expire) == expected_rem
+        assert event_status(1, None, d, cycle_type="monthly_card", expire_date=expire) == "reminding"
+        assert is_due(1, None, d, None, cycle_type="monthly_card", expire_date=expire)
+        assert not is_due(1, None, d, d, cycle_type="monthly_card", expire_date=expire)
+
+    # 到期次日：已过期，不自动循环，停止提醒（即使关闭提醒状态仍为 expired）
+    after = date(2027, 1, 1)
+    assert days_until_refresh(1, after, cycle_type="monthly_card", expire_date=expire) == -1
+    assert event_status(1, None, after, cycle_type="monthly_card", expire_date=expire) == "expired"
+    assert event_status(1, None, after, remind_enabled=False, cycle_type="monthly_card", expire_date=expire) == "expired"
+    assert not is_due(1, None, after, None, cycle_type="monthly_card", expire_date=expire)
+
+    # 未过期且关闭提醒 -> muted 且不提醒
+    assert event_status(1, None, date(2026, 12, 29), remind_enabled=False, cycle_type="monthly_card", expire_date=expire) == "muted"
+    assert not is_due(1, None, date(2026, 12, 29), None, remind_enabled=False, cycle_type="monthly_card", expire_date=expire)
+
+    # 续费顺延逻辑：未过期叠加，今日到期从今日加，已过期从今日重新起算
+    assert renew_monthly_card_date(date(2026, 12, 31), date(2026, 12, 29)) == date(2027, 1, 30)
+    assert renew_monthly_card_date(date(2026, 12, 31), date(2026, 12, 31)) == date(2027, 1, 30)
+    assert renew_monthly_card_date(date(2026, 12, 20), date(2026, 12, 31)) == date(2027, 1, 30)
+
+    # 文案与分组合并通知
+    ev_line = reminder_line("原神", "深境螺旋", 2, 16, "12层")
+    card_line_days = reminder_line(
+        "原神", "空月祝福", 2, 1, "官服大号", cycle_type="monthly_card", expire_date=date(2026, 12, 31)
+    )
+    card_line_today = reminder_line(
+        "崩坏：星穹铁道", "列车补给凭证", 0, 1, "", cycle_type="monthly_card", expire_date=date(2026, 12, 29)
+    )
+    assert card_line_days == "【原神|空月祝福|剩2天（2026-12-31到期）|官服大号】"
+    assert card_line_today == "【崩坏：星穹铁道|列车补给凭证|今日到期（月卡）】"
+
+    t_ev, bt_ev, txt_ev = build_reminder_notification([ev_line], [])
+    assert t_ev == "周期活动到期提醒"
+    assert bt_ev == "【周期活动到期提醒】"
+    assert txt_ev == ev_line
+
+    t_card, bt_card, txt_card = build_reminder_notification([], [card_line_days])
+    assert t_card == "月卡到期提醒"
+    assert bt_card == "【月卡到期提醒】"
+    assert txt_card == card_line_days
+
+    t_both, bt_both, txt_both = build_reminder_notification([ev_line], [card_line_days, card_line_today])
+    assert t_both == "周期活动与月卡到期提醒"
+    assert bt_both == "【周期活动与月卡到期提醒】"
+    assert "[周期活动]" in txt_both
+    assert "[月卡提醒]" in txt_both
+    assert txt_both.index("[周期活动]") < txt_both.index("[月卡提醒]")
+
+
+def test_api_monthly_card_crud_renew_and_merged_notifications(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        plugin, config = await _build_plugin(tmp_path)
+        plugin._active = True
+        try:
+            fake_now = datetime(2026, 12, 29, 9, 5, tzinfo=NEVER_DATE.tzinfo)
+            mock_dt = MagicMock(wraps=datetime)
+            mock_dt.now.return_value = fake_now
+            send_mock = AsyncMock(
+                return_value=SimpleNamespace(succeeded=True, attempted=1, failed=[])
+            )
+
+            with (
+                patch("periodic_event_reminder.plugin.datetime", mock_dt),
+                patch("periodic_event_reminder.api.datetime", mock_dt),
+                patch("periodic_event_reminder.plugin.Notify.send_global", send_mock),
+            ):
+                game_uid = _json_body(
+                    await plugin.game_add(_make_request({"name": "原神"}))
+                )["data"]
+
+                # 添加一个处于 3 天窗口的周期活动（每月 1 号刷新，2026-12-29 剩 3 天）
+                ev_uid = _json_body(
+                    await plugin.event_add(
+                        _make_request(
+                            {
+                                "gameUid": game_uid,
+                                "name": "深境螺旋",
+                                "cycleType": "monthly",
+                                "refreshDay": 1,
+                            }
+                        )
+                    )
+                )["data"]
+
+                # 通过「当前剩余天数」添加月卡（剩 2 天 -> 2026-12-31 到期）
+                card1_uid = _json_body(
+                    await plugin.event_add(
+                        _make_request(
+                            {
+                                "gameUid": game_uid,
+                                "name": "空月祝福",
+                                "cycleType": "monthly_card",
+                                "remainingDays": 2,
+                                "note": "大号",
+                            }
+                        )
+                    )
+                )["data"]
+
+                # 通过「到期日期」添加一张今日到期月卡（2026-12-29）
+                card2_uid = _json_body(
+                    await plugin.event_add(
+                        _make_request(
+                            {
+                                "gameUid": game_uid,
+                                "name": "小号月卡",
+                                "cycleType": "monthly_card",
+                                "expireDate": "2026-12-29",
+                            }
+                        )
+                    )
+                )["data"]
+
+                state = _json_body(await plugin.state())["data"]
+                items = {item["uid"]: item for item in state["games"][0]["events"]}
+                assert items[card1_uid]["cycleType"] == "monthly_card"
+                assert items[card1_uid]["expireDate"] == "2026-12-31"
+                assert items[card1_uid]["daysRemaining"] == 2
+                assert items[card1_uid]["status"] == "reminding"
+
+                assert items[card2_uid]["expireDate"] == "2026-12-29"
+                assert items[card2_uid]["daysRemaining"] == 0
+                assert items[card2_uid]["status"] == "reminding"
+
+                # 月卡不允许调用 complete，周期活动不允许调用 renew
+                bad_complete = _json_body(
+                    await plugin.event_complete(
+                        _make_request({"uid": card1_uid, "completed": True})
+                    )
+                )
+                assert bad_complete["code"] == 400
+                bad_renew = _json_body(
+                    await plugin.event_renew(_make_request({"uid": ev_uid, "days": 30}))
+                )
+                assert bad_renew["code"] == 400
+
+                # 自动检查：合并发送周期活动 + 两张月卡（共 3 条）
+                outcome = await plugin.check_and_send(automatic=True)
+                assert outcome.sent is True
+                assert outcome.due_count == 3
+                assert send_mock.await_count == 1
+                payload = send_mock.await_args.args[0]
+                assert payload.title == "周期活动与月卡到期提醒"
+                assert "[周期活动]" in payload.text
+                assert "[月卡提醒]" in payload.text
+                assert "深境螺旋" in payload.text
+                assert "空月祝福" in payload.text
+                assert "今日到期（月卡）" in payload.text
+
+                # 仅修改备注不清除今日去重标记
+                await plugin.event_update(
+                    _make_request({"uid": card1_uid, "note": "官服大号"})
+                )
+                outcome_same_day = await plugin.check_and_send(automatic=True)
+                assert outcome_same_day.sent is False
+                assert send_mock.await_count == 1
+
+                # 对未过期的 card1 一键续费 +30 天：2026-12-31 + 30 -> 2027-01-30（剩 32 天）
+                res_renew = _json_body(
+                    await plugin.event_renew(_make_request({"uid": card1_uid}))
+                )
+                assert res_renew["code"] == 200
+                items_after_renew = {
+                    item["uid"]: item
+                    for item in _json_body(await plugin.state())["data"]["games"][0]["events"]
+                }
+                assert items_after_renew[card1_uid]["expireDate"] == "2027-01-30"
+                assert items_after_renew[card1_uid]["daysRemaining"] == 32
+                assert items_after_renew[card1_uid]["status"] == "normal"
+
+                # 来到次日 2026-12-30：card2 已过期（-1 天），不再触发提醒；先将周期活动标完成，确认无待推
+                mock_dt.now.return_value = datetime(
+                    2026, 12, 30, 9, 5, tzinfo=NEVER_DATE.tzinfo
+                )
+                await plugin.event_complete(_make_request({"uid": ev_uid, "completed": True}))
+
+                items_next = {
+                    item["uid"]: item
+                    for item in _json_body(await plugin.state())["data"]["games"][0]["events"]
+                }
+                assert items_next[card2_uid]["daysRemaining"] == -1
+                assert items_next[card2_uid]["status"] == "expired"
+                assert _json_body(await plugin.check_now())["data"]["result"] == "nothing-due"
+
+                # 对已过期的 card2 一键续费 +30 天：从今天 2026-12-30 重新起算 -> 2027-01-29（剩 30 天）
+                res_renew2 = _json_body(
+                    await plugin.event_renew(_make_request({"uid": card2_uid}))
+                )
+                assert res_renew2["code"] == 200
+                items_after_renew2 = {
+                    item["uid"]: item
+                    for item in _json_body(await plugin.state())["data"]["games"][0]["events"]
+                }
+                assert items_after_renew2[card2_uid]["expireDate"] == "2027-01-29"
+                assert items_after_renew2[card2_uid]["daysRemaining"] == 30
+                assert items_after_renew2[card2_uid]["status"] == "normal"
         finally:
             await plugin.on_disable()
             await _release_config(config)

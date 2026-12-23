@@ -1,4 +1,4 @@
-"""周期性活动推送插件配置：游戏 → 周期活动两级集合、完成状态、通知去重与提醒设置。"""
+"""周期性活动推送插件配置：游戏 → 周期活动/月卡两级集合、完成状态、通知去重与提醒设置。"""
 
 from datetime import datetime
 from typing import Annotated, Literal
@@ -21,13 +21,13 @@ NEVER_DATE = datetime(2000, 1, 1, tzinfo=UTC8)
 
 
 class EventEntry(ConfigEntry):
-    """一个按月刷新的游戏活动：名称、每月刷新日、本周期完成标识与每日去重记录。"""
+    """一个游戏周期活动或月卡条目：刷新/到期规则、状态与每日去重记录。"""
 
     class InfoFields(ConfigGroup):
-        Name: str = Field(default="", description="活动名称")
-        CycleType: Literal["monthly", "interval"] = Field(
+        Name: str = Field(default="", description="活动或月卡名称")
+        CycleType: Literal["monthly", "interval", "monthly_card"] = Field(
             default="monthly",
-            description="周期类型：monthly 按月固定日；interval 按自定义天数循环",
+            description="周期类型：monthly 按月固定日；interval 按自定义天数循环；monthly_card 月卡到期提醒",
         )
         RefreshDay: int = Field(default=1, ge=1, le=31, description="每月刷新日（1-31）")
         IntervalDays: int = Field(
@@ -38,6 +38,12 @@ class EventEntry(ConfigEntry):
         ] = Field(
             default_factory=lambda: NEVER_DATE,
             description="自定义天数循环的起始基准日",
+        )
+        ExpireDate: Annotated[
+            datetime, tz(UTC8), ui(format="date")
+        ] = Field(
+            default_factory=lambda: NEVER_DATE,
+            description="月卡到期日期",
         )
         RemindEnabled: bool = Field(default=True, description="是否开启到期前倒计时提醒")
         Note: str = Field(default="", max_length=100, description="备注")
