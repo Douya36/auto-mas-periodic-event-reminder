@@ -92,7 +92,9 @@ class PeriodicEventConfig(PluginConfig):
             description="每日提醒时间（北京时间）",
         )
 
-    Settings: SettingsFields = Field(default_factory=SettingsFields)
+    Settings: Annotated[
+        SettingsFields, ui(visibility=UiVisibility.HIDE)
+    ] = Field(default_factory=SettingsFields)
 
     Games: ConfigCollection[GameEntry] = collection(GameEntry)
 
